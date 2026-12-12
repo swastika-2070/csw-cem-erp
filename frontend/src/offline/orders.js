@@ -12,6 +12,8 @@ import {
   listDedicatedRecords,
 } from "./cache.js";
 
+import { getProductStockItem } from "./stock.js";
+
 import { getPaymentsFromCache } from "./reads.js";
 
 const STOCK_DEDUCTED = new Set([
@@ -105,6 +107,7 @@ export async function applyCreate({ data, operationId }) {
   const now = nowIso();
 
   let contact = data?.contact;
+
   if (contact && typeof contact !== "object") {
     const { getCachedByModuleAndId: getById } = await import("./cache.js");
     const found = await getById("contacts", "/contacts", contact);
@@ -121,14 +124,41 @@ export async function applyCreate({ data, operationId }) {
     };
   }
 
+  const stockRecords = await listDedicatedRecords("productStock");
+
+  const items = await Promise.all(
+    (data?.items || []).map(async (item) => {
+      const stock = stockRecords.find(
+        (row) =>
+          String(row.data?.size || "").toLowerCase() ===
+          String(item.size || "").toLowerCase()
+      )?.data;
+
+      if (!stock) {
+        throw new Error(
+          `Stock for ${item.size} is not cached. Refresh Product Stock while online before creating this order offline.`
+        );
+      }
+
+      return {
+        ...item,
+        productStock: stock._id,
+        productName: stock.name,
+        unit: stock.unit || "Reel",
+      };
+    })
+  );
+
   const base = {
     ...(data || {}),
+    items,
     _id: `pending:${operationId}`,
     __opId: operationId,
     __pending: true,
     orderNumber: `PO-NEW-${shortId}`,
     orderDate: now,
     status: "Draft",
+    stockStatus: "Pending",
     contact,
     amountPaid: 0,
     paymentStatus: "Pending",
@@ -141,7 +171,9 @@ export async function applyCreate({ data, operationId }) {
     optimistic,
     ...list.filter((o) => o.__opId !== operationId),
   ]);
+
   await upsertDedicatedRecord("orders", optimistic);
+
   return optimistic;
 }
 
@@ -164,66 +196,235 @@ export async function applyUpdate({ id, data, operationId }) {
 export async function applyStatus({ id, data, operationId }) {
   const newStatus = data?.status;
   const order = await getCachedOrder(id);
-  if (!order)
+
+  if (!order) {
     throw new Error("Order not cached — open it once online first.");
-
-  const wasDeducted = STOCK_DEDUCTED.has(order.status);
-  const willDeduct = STOCK_DEDUCTED.has(newStatus);
-  let stockDeductedAt = order.stockDeductedAt;
-  let deltaSign = 0;
-
-  if (!wasDeducted && willDeduct) {
-    deltaSign = -1;
-    stockDeductedAt = nowIso();
-  } else if (wasDeducted && newStatus === "Cancelled") {
-    deltaSign = +1;
-    stockDeductedAt = null;
   }
 
-  if (deltaSign !== 0) {
-    const sizeNum = (v) => {
-      const n = parseFloat(String(v ?? "").replace(/[^\d.]/g, ""));
-      return Number.isFinite(n) ? n : NaN;
-    };
-    const kgOf = (s) => (Number.isFinite(Number(s.sizeKg)) ? Number(s.sizeKg) : sizeNum(s.size));
+  const allowedTransitions = {
+    Draft: ["Confirmed", "Cancelled"],
+    Confirmed: ["In Production", "Ready for Dispatch", "Cancelled"],
+    "In Production": ["Ready for Dispatch", "Cancelled"],
+    "Ready for Dispatch": ["Dispatched", "Cancelled"],
+    Dispatched: ["Delivered"],
+    Delivered: [],
+    Cancelled: [],
+  };
 
-    // total qty needed per reel size
-    const need = new Map();
-    for (const item of order.items || []) {
-      const kg = sizeNum(item.size);
-      const qty = Number(item.quantity) || 0;
-      if (Number.isFinite(kg) && qty) need.set(kg, (need.get(kg) || 0) + qty);
-    }
-
-    const adjust = (s) => {
-      const qty = need.get(kgOf(s));
-      if (!qty) return s;
-      const delta = deltaSign * qty;
-      const adj = (f) => (s[f] !== undefined ? { [f]: Math.max(0, Number(s[f] || 0) + delta) } : {});
-      return { ...s, ...adj("quantity"), ...adj("freeQty"), __pending: true };
-    };
-
-    let touched = 0;
-    await patchCachedCollections("/products/stock", (list) =>
-      list.map((s) => { const n = adjust(s); if (n !== s) touched++; return n; })
+  if (!allowedTransitions[order.status]?.includes(newStatus)) {
+    throw new Error(
+      `Cannot change order status from ${order.status} to ${newStatus}.`
     );
+  }
+
+  const stockStatus = order.stockStatus || "Pending";
+  const allowReserved = data?.allowReserved === true;
+
+  // Cancellation is not allowed while active payment records exist.
+  if (newStatus === "Cancelled") {
+    const payments = await getPaymentsFromCache();
+
+    const activePayments = payments.filter((payment) => {
+      const paymentOrderId = payment.order?._id || payment.order;
+
+      return (
+        String(paymentOrderId) === String(id) &&
+        payment.isActive !== false
+      );
+    });
+
+    if (activePayments.length > 0) {
+      throw new Error(
+        "Reverse the existing payment records before cancelling this order."
+      );
+    }
+  }
+
+  const stockChanges = new Map();
+  const updatedItems = (order.items || []).map((item) => ({ ...item }));
+
+  const shouldDeduct =
+    newStatus === "Confirmed" &&
+    ["Pending", "Reserved"].includes(stockStatus);
+
+  const shouldRestore =
+    newStatus === "Cancelled" &&
+    stockStatus === "Deducted";
+
+  const shouldRelease =
+    newStatus === "Cancelled" &&
+    stockStatus === "Reserved";
+
+  if (shouldDeduct || shouldRestore || shouldRelease) {
+    const stockRecords = await listDedicatedRecords("productStock");
+
+    const stockById = new Map(
+      stockRecords.map((row) => [
+        String(row.recordId),
+        row.data,
+      ])
+    );
+
+    for (let i = 0; i < updatedItems.length; i++) {
+      const item = updatedItems[i];
+      const stockId = String(
+        item.productStock?._id || item.productStock || ""
+      );
+
+      const quantity = Number(item.quantity);
+
+      if (!stockId || !Number.isFinite(quantity) || quantity <= 0) {
+        throw new Error(`Invalid stock information for ${item.size}.`);
+      }
+
+      const stock = stockById.get(stockId);
+
+      if (!stock) {
+        throw new Error(
+          `Stock for ${item.size} is not cached. Refresh Product Stock while online before changing this order's status offline.`
+        );
+      }
+
+      const previous = stockChanges.get(stockId) || {
+        ...stock,
+        quantity: Number(stock.quantity || 0),
+        reservedQty: Number(stock.reservedQty || 0),
+      };
+
+      if (shouldDeduct) {
+        const freeQty = previous.quantity - previous.reservedQty;
+
+        if (
+          previous.quantity < quantity ||
+          previous.reservedQty < 0 ||
+          previous.reservedQty > previous.quantity
+        ) {
+          throw new Error(`Insufficient or inconsistent stock for ${item.size}.`);
+        }
+
+        let reservedUsed = 0;
+
+        if (stockStatus === "Reserved") {
+          if (previous.reservedQty < quantity) {
+            throw new Error(
+              `Reserved stock is insufficient for ${item.size}.`
+            );
+          }
+
+          reservedUsed = quantity;
+        } else {
+          reservedUsed = Math.max(quantity - freeQty, 0);
+
+          if (reservedUsed > 0 && !allowReserved) {
+            throw new Error(
+              `This order needs ${reservedUsed} reserved ${item.size} reels. Confirm the reserved-stock override while online.`
+            );
+          }
+        }
+
+        previous.quantity -= quantity;
+        previous.reservedQty -= reservedUsed;
+
+        item.reservedQtyUsed = reservedUsed;
+      }
+
+      if (shouldRestore) {
+        const reservedUsed = Number(item.reservedQtyUsed || 0);
+
+        if (
+          !Number.isFinite(reservedUsed) ||
+          reservedUsed < 0 ||
+          reservedUsed > quantity
+        ) {
+          throw new Error(
+            `Reservation information is inconsistent for ${item.size}.`
+          );
+        }
+
+        previous.quantity += quantity;
+        previous.reservedQty += reservedUsed;
+      }
+
+      if (shouldRelease) {
+        if (previous.reservedQty < quantity) {
+          throw new Error(
+            `Reserved quantity is insufficient to release ${item.size}.`
+          );
+        }
+
+        previous.reservedQty -= quantity;
+      }
+
+      if (
+        previous.quantity < 0 ||
+        previous.reservedQty < 0 ||
+        previous.reservedQty > previous.quantity
+      ) {
+        throw new Error(`Invalid resulting stock for ${item.size}.`);
+      }
+
+      stockChanges.set(stockId, previous);
+    }
+  }
+
+  // Update cached stock collections and dedicated stock records.
+  if (stockChanges.size > 0) {
+    const changes = stockChanges;
+
+    await patchCachedCollections("/products/stock", (list) =>
+      list.map((stock) => {
+        const next = changes.get(String(stock._id));
+        if (!next) return stock;
+
+        return {
+          ...stock,
+          quantity: next.quantity,
+          reservedQty: next.reservedQty,
+          freeQty: next.quantity - next.reservedQty,
+          __pending: true,
+        };
+      })
+    );
+
     await patchDedicatedRecordsByModule(
       "productStock",
-      (s) => need.has(kgOf(s)),
-      (s) => adjust(s)
+      (stock) => changes.has(String(stock._id)),
+      (stock) => {
+        const next = changes.get(String(stock._id));
+
+        return {
+          ...stock,
+          quantity: next.quantity,
+          reservedQty: next.reservedQty,
+          freeQty: next.quantity - next.reservedQty,
+          __pending: true,
+        };
+      }
     );
-    console.log("[offline] stock rows patched:", touched, "needed:", [...need]);
   }
+
+  const now = nowIso();
 
   const updated = {
     ...order,
+    items: updatedItems,
     status: newStatus,
-    stockDeductedAt,
+    stockStatus:
+      shouldDeduct ? "Deducted" :
+      shouldRestore || shouldRelease ? "Restored" :
+      stockStatus,
+    ...(shouldDeduct ? { stockDeductedAt: now } : {}),
+    ...(shouldRestore || shouldRelease
+      ? { stockRestoredAt: now }
+      : {}),
     ...(newStatus === "Dispatched" && !order.dispatchedDate
-      ? { dispatchedDate: nowIso() }
+      ? { dispatchedDate: now }
       : {}),
     ...(newStatus === "Delivered" && !order.deliveredDate
-      ? { deliveredDate: nowIso() }
+      ? { deliveredDate: now }
+      : {}),
+    ...(newStatus === "Cancelled" && !order.cancelledDate
+      ? { cancelledDate: now }
       : {}),
     __pending: true,
     __opId: operationId,
@@ -231,14 +432,35 @@ export async function applyStatus({ id, data, operationId }) {
 
   await patchOrderCaches(id, () => updated);
   await upsertDedicatedRecord("orders", updated);
+
   return updated;
 }
 
 export async function applyDelete({ id }) {
-    await patchCachedCollections("/orders", (list) =>
-    list.filter((o) => String(o._id) !== String(id))
+  const order = await getCachedOrder(id);
+
+  if (!order) {
+    throw new Error("Order not cached — open it once online first.");
+  }
+
+  if (!["Draft", "Cancelled"].includes(order.status)) {
+    throw new Error(
+      "Only Draft or Cancelled orders can be deleted."
+    );
+  }
+
+  if (["Reserved", "Deducted"].includes(order.stockStatus)) {
+    throw new Error(
+      "This order still holds or reserves stock. Cancel it first."
+    );
+  }
+
+  await patchCachedCollections("/orders", (list) =>
+    list.filter((order) => String(order._id) !== String(id))
   );
+
   await removeDedicatedRecord("orders", id);
+
   return null;
 }
 

@@ -8,6 +8,7 @@ import {
   patchCachedCollections,
   upsertDedicatedRecord,
   removeDedicatedRecord,
+  rewriteQueuedReferences,
 } from "./cache.js";
 
 const MODULE = "follow-ups";
@@ -131,8 +132,6 @@ export async function applyDelete({ id }) {
   return null;
 }
 
-/* SERVER RECONCILIATION */
-
 export async function reconcileCreate({
   url,
   operationId,
@@ -145,11 +144,20 @@ export async function reconcileCreate({
   const created = response?.data?.data;
 
   if (!created?._id) {
-    console.warn("[follow-ups] Create reconciliation: server record missing", response);
+    console.warn(
+      "[follow-ups] Create reconciliation: server record missing",
+      response
+    );
     return;
   }
 
   const temporaryId = `pending:${operationId}`;
+
+  await rewriteQueuedReferences(
+    temporaryId,
+    String(created._id)
+  );
+
   const optimistic = await findFollowUp(temporaryId);
   const reconciled = cleanRecord(optimistic, created);
 
